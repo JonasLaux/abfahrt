@@ -38,8 +38,9 @@ jobs:
 
       - name: Check signature
         run: |
-          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk | grep "certificate DN"
-          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk | grep "SHA-256"
+          # The runner has several build-tools versions; use the newest apksigner.
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
+          "$apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk | grep -E "certificate (DN|SHA-256)"
 
       - name: Publish release
         if: github.ref_type == 'tag'

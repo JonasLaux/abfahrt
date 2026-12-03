@@ -64,7 +64,7 @@ git tag v1.1 && git push origin v1.1
 
 The version comes from the tag: `v1.2.3` becomes version name 1.2.3 and version code 10203, so every new tag must be higher than the last. Phones install it over the old version and keep their settings.
 
-The workflow signs with two repository secrets, `KEYSTORE_BASE64` (the keystore, base64-encoded) and `KEYSTORE_PASSWORD`. To build a signed release locally instead, see below.
+The workflow signs with two repository secrets, `KEYSTORE_BASE64` (the keystore, base64-encoded) and `KEYSTORE_PASSWORD`. To build a signed release locally instead, see Build above.
 
 ## How it works
 
