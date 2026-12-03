@@ -45,7 +45,7 @@ echo "sdk.dir=/path/to/android/sdk" > local.properties
 ./gradlew testDebugUnitTest assembleDebug   # app/build/outputs/apk/debug/app-debug.apk
 ```
 
-`./gradlew assembleRelease` builds a shrunk release APK. It is signed only if `~/.abfahrt-release/signing.properties` exists:
+`./gradlew assembleRelease -PversionTag=v1.1` builds a shrunk release APK. It is signed only if `~/.abfahrt-release/signing.properties` exists:
 
 ```properties
 storeFile=/absolute/path/to/abfahrt.jks
@@ -53,6 +53,18 @@ password=your-keystore-password
 ```
 
 The key alias must be `abfahrt`. Without that file the build produces `app-release-unsigned.apk`. Keep the keystore safe: an update signed with a different key can only be installed after uninstalling the old app.
+
+## Release
+
+Push a version tag. GitHub Actions tests, builds, signs and publishes the release:
+
+```sh
+git tag v1.1 && git push origin v1.1
+```
+
+The version comes from the tag: `v1.2.3` becomes version name 1.2.3 and version code 10203, so every new tag must be higher than the last. Phones install it over the old version and keep their settings.
+
+The workflow signs with two repository secrets, `KEYSTORE_BASE64` (the keystore, base64-encoded) and `KEYSTORE_PASSWORD`. To build a signed release locally instead, see below.
 
 ## How it works
 

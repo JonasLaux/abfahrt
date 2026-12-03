@@ -1,0 +1,48 @@
+# Push a tag like v1.1 to build, sign and publish a release.
+# Run it by hand (Actions tab) to build and check signing without publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Install Android platform
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" > /dev/null
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p ~/.abfahrt-release
+          echo "$KEYSTORE_BASE64" | base64 -d > ~/.abfahrt-release/abfahrt.jks
+          printf 'storeFile=%s\npassword=%s\n' "$HOME/.abfahrt-release/abfahrt.jks" "$KEYSTORE_PASSWORD" > ~/.abfahrt-release/signing.properties
+
+      - name: Test and build
+        run: ./gradlew testDebugUnitTest assembleRelease -PversionTag="${{ github.ref_type == 'tag' && github.ref_name || 'v1.0' }}"
+
+      - name: Check signature
+        run: |
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk | grep "certificate DN"
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk | grep "SHA-256"
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" app/build/outputs/apk/release/app-release.apk --title "Abfahrt ${GITHUB_REF_NAME#v}" --generate-notes

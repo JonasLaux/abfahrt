@@ -12,8 +12,11 @@ android {
         applicationId = "dev.wlwidget"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        // Release builds get their version from the tag, e.g. -PversionTag=v1.2.3 -> name 1.2.3, code 10203.
+        val tag = (findProperty("versionTag") as String?)?.removePrefix("v")
+        val parts = tag?.split(".")?.map { it.toInt() }
+        versionCode = parts?.let { (it + listOf(0, 0)).let { p -> p[0] * 10_000 + p[1] * 100 + p[2] } } ?: 1
+        versionName = tag ?: "1.0"
     }
     buildFeatures { compose = true }
 
