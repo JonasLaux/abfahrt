@@ -1,0 +1,78 @@
+# Abfahrt
+
+A small Android home-screen widget that shows the next departures for your Vienna public transport stops, live.
+
+<p>
+  <img src="docs/widget-light.png" width="420" alt="Widget in light mode: Antonigasse 42 to Schottentor in 3 minutes, Pilgramgasse U4 to Heiligenstadt now and to Hütteldorf in 2 minutes, 14A to Reumannplatz in 1 minute">
+  <img src="docs/widget-dark.png" width="420" alt="The same widget in dark mode">
+</p>
+
+- Up to 4 lines, each at one station, in one direction or both.
+- The next departure is shown large and the two after it small. Live times are shown in the accent colour, timetable-only times in grey.
+- Updates about once a minute while the screen is on. It stops when the screen is off, so it barely uses battery. Tap the widget to update it right away.
+- Follows your wallpaper colours and light or dark mode. A smaller widget shows fewer rows.
+
+It deliberately does nothing else: no route planning, maps, alerts or notifications.
+
+## Install
+
+Download `app-release.apk` from the [latest release](../../releases/latest) on your phone, open it, and allow installing from that app when Android asks. Then long-press your home screen, open **Widgets**, and add **Abfahrt**.
+
+Requires Android 8.0 or newer.
+
+## Set up
+
+<img src="docs/setup.png" width="260" align="right" alt="Setup screen listing four entries with move and remove buttons">
+
+Open the **Abfahrt** app from your app drawer, or tap the empty widget.
+
+1. Type a stop name under **Add a stop** and pick it.
+2. The app lists every line that currently serves that stop. Tap a destination, or **Both directions**.
+3. Reorder or remove entries with the arrows and the cross.
+
+The widget updates as soon as you change something.
+
+A stop only lists lines that have departures coming up, so at night some lines may be missing.
+
+<br clear="right">
+
+## Build
+
+Requires JDK 17 and the Android SDK, with platform 37.2 installed.
+
+```sh
+echo "sdk.dir=/path/to/android/sdk" > local.properties
+./gradlew testDebugUnitTest assembleDebug   # app/build/outputs/apk/debug/app-debug.apk
+```
+
+`./gradlew assembleRelease` builds a shrunk release APK. It is signed only if `~/.abfahrt-release/signing.properties` exists:
+
+```properties
+storeFile=/absolute/path/to/abfahrt.jks
+password=your-keystore-password
+```
+
+The key alias must be `abfahrt`. Without that file the build produces `app-release-unsigned.apk`. Keep the keystore safe: an update signed with a different key can only be installed after uninstalling the old app.
+
+## How it works
+
+| File | What it does |
+| --- | --- |
+| `Data.kt` | Calls the Wiener Linien realtime monitor API, parses departures and stores the configured entries. |
+| `Widget.kt` | The Glance widget, its layout, and the refresh schedule. |
+| `ConfigActivity.kt` | The setup screen, built with Jetpack Compose and Material 3. |
+| `assets/stations.csv` | The station list bundled into the app, so search works offline. |
+
+- **One request per refresh.** All configured stations are fetched together, and requests are at least 15 seconds apart, as the API's fair-use rule asks.
+- **Refresh only while the screen is on.** A non-waking repeating alarm fires about every minute. Android holds it while the phone sleeps and delivers it when the screen turns on, so the widget updates right after you unlock. The app also checks that the screen is on before fetching.
+- **Offline.** The last good data stays on the widget. Countdowns keep running from the stored departure times, and after 3 minutes without new data the footer says "offline".
+
+## Data
+
+Departure data and the station list come from [Wiener Linien Open Government Data](https://www.wienerlinien.at/open-data), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Data source: Wiener Linien.
+
+This is a personal project. It is not affiliated with or endorsed by Wiener Linien.
+
+## License
+
+[MIT](LICENSE)

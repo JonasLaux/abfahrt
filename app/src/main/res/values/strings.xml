@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Abfahrt</string>
+    <string name="widget_description">Next departures for your Vienna stops</string>
+</resources>

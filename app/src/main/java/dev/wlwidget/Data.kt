@@ -1,0 +1,105 @@
+package dev.wlwidget
+
+import android.content.Context
+import androidx.compose.ui.graphics.Color
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+
+const val MAX_ENTRIES = 4
+const val TIMES_SHOWN = 3
+
+private const val API = "https://www.wienerlinien.at/ogd_realtime/monitor"
+private val TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSZ")
+
+/** One line at one station. [dirs] maps the API's direction code (H/R) to its destination; two dirs = both directions. */
+data class Entry(val diva: String, val station: String, val line: String, val type: String, val dirs: List<Pair<String, String>>)
+data class Departure(val at: Long, val realtime: Boolean)
+data class DirTimes(val towards: String, val departures: List<Departure>)
+
+fun Context.prefs() = getSharedPreferences("wl", Context.MODE_PRIVATE)
+fun Context.entries() = entriesFromJson(prefs().getString("entries", null))
+
+fun entriesToJson(entries: List<Entry>): String = JSONArray(entries.map { e ->
+    JSONObject().put("diva", e.diva).put("station", e.station).put("line", e.line).put("type", e.type)
+        .put("dirs", JSONArray(e.dirs.map { JSONArray(listOf(it.first, it.second)) }))
+}).toString()
+
+fun entriesFromJson(s: String?): List<Entry> {
+    val a = JSONArray(s ?: return emptyList())
+    return List(a.length()) { i ->
+        val o = a.getJSONObject(i)
+        val d = o.getJSONArray("dirs")
+        Entry(o.getString("diva"), o.getString("station"), o.getString("line"), o.getString("type"),
+            List(d.length()) { j -> d.getJSONArray(j).let { it.getString(0) to it.getString(1) } })
+    }
+}
+
+/** Blocking. Fetches live departures for all given stations in one request. */
+fun fetchMonitor(divas: Collection<String>): String {
+    val c = URL(API + "?" + divas.joinToString("&") { "diva=$it" }).openConnection() as HttpURLConnection
+    c.connectTimeout = 8_000
+    c.readTimeout = 8_000
+    try {
+        if (c.responseCode != 200) throw IOException("HTTP ${c.responseCode}")
+        val body = c.inputStream.bufferedReader().readText()
+        JSONObject(body).getJSONObject("data").getJSONArray("monitors") // reject error replies so they never replace good data
+        return body
+    } finally {
+        c.disconnect()
+    }
+}
+
+/** (station DIVA, line object) for every line in a monitor reply. */
+fun lines(json: String): List<Pair<String, JSONObject>> {
+    val monitors = JSONObject(json).optJSONObject("data")?.optJSONArray("monitors") ?: return emptyList()
+    return (0 until monitors.length()).flatMap { i ->
+        val m = monitors.getJSONObject(i)
+        val diva = m.getJSONObject("locationStop").getJSONObject("properties").getString("name")
+        val ls = m.getJSONArray("lines")
+        List(ls.length()) { diva to ls.getJSONObject(it) }
+    }
+}
+
+/** Departures per direction of [e], merged across platforms and sorted. */
+fun departures(all: List<Pair<String, JSONObject>>, e: Entry): List<DirTimes> {
+    val matching = all.filter { (diva, l) -> diva == e.diva && l.getString("name") == e.line }.map { it.second }
+    return e.dirs.map { (dir, towards) ->
+        DirTimes(towards, matching.filter { it.optString("direction") == dir }.flatMap { l ->
+            val deps = l.optJSONObject("departures")?.optJSONArray("departure") ?: JSONArray()
+            (0 until deps.length()).mapNotNull { k ->
+                val t = deps.getJSONObject(k).optJSONObject("departureTime") ?: return@mapNotNull null
+                val s = t.optString("timeReal").ifEmpty { t.optString("timePlanned") }.ifEmpty { return@mapNotNull null }
+                Departure(OffsetDateTime.parse(s, TIME).toInstant().toEpochMilli(), t.has("timeReal"))
+            }
+        }.sortedBy { it.at })
+    }
+}
+
+/** Every line serving station [diva], each with all its directions, for the setup screen. */
+fun lineOptions(json: String, diva: String, station: String): List<Entry> =
+    lines(json).filter { it.first == diva }.map { it.second }.groupBy { it.getString("name") }.map { (name, ls) ->
+        Entry(diva, station, name, ls.first().optString("type"),
+            ls.map { it.optString("direction") to it.optString("towards").trim() }.distinctBy { it.first })
+    }
+
+fun upcoming(d: DirTimes, now: Long) = d.departures.filter { it.at >= now - 30_000 }.take(TIMES_SHOWN)
+
+fun minutes(at: Long, now: Long) = ((at - now) / 60_000).coerceAtLeast(0).toInt()
+
+fun lineColor(line: String, type: String) = Color(
+    when (line) {
+        "U1" -> 0xFFE3000F; "U2" -> 0xFFA862A4; "U3" -> 0xFFEE7D00
+        "U4" -> 0xFF319F49; "U5" -> 0xFF2E9FA4; "U6" -> 0xFF9D6930
+        else -> when {
+            type.startsWith("ptTram") -> 0xFFC8102E
+            type == "ptTrainS" -> 0xFF0089C4
+            type.startsWith("ptBus") || type == "ptRufBus" -> 0xFF1F3F6E
+            else -> 0xFF555555
+        }
+    }
+)
