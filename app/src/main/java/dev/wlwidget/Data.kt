@@ -9,6 +9,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.cos
+import kotlin.math.pow
 
 const val MAX_ENTRIES = 4
 const val TIMES_SHOWN = 3
@@ -63,6 +65,25 @@ fun lines(json: String): List<Pair<String, JSONObject>> {
         val ls = m.getJSONArray("lines")
         List(ls.length()) { diva to ls.getJSONObject(it) }
     }
+}
+
+/** (lat, lon) of each station's first platform in a monitor reply. */
+fun stopPositions(json: String): Map<String, Pair<Double, Double>> {
+    val monitors = JSONObject(json).optJSONObject("data")?.optJSONArray("monitors") ?: return emptyMap()
+    val out = mutableMapOf<String, Pair<Double, Double>>()
+    for (i in 0 until monitors.length()) {
+        val stop = monitors.getJSONObject(i).getJSONObject("locationStop")
+        val c = stop.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
+        out.putIfAbsent(stop.getJSONObject("properties").getString("name"), c.getDouble(1) to c.getDouble(0))
+    }
+    return out
+}
+
+/** DIVA of the configured station closest to ([lat], [lon]), or null if no station has a position. */
+fun nearestStation(entries: List<Entry>, positions: Map<String, Pair<Double, Double>>, lat: Double, lon: Double): String? {
+    val k = cos(Math.toRadians(lat)) // flat-earth distance is plenty within one city
+    return entries.map { it.diva }.distinct().filter { it in positions }
+        .minByOrNull { d -> positions.getValue(d).let { (a, b) -> (a - lat).pow(2) + ((b - lon) * k).pow(2) } }
 }
 
 /** Departures per direction of [e], merged across platforms and sorted. */

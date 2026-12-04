@@ -41,6 +41,17 @@ class DataTest {
         assertEquals(listOf(0, 0, 2), up.map { minutes(it.at, now) })
     }
 
+    @Test fun nearestStationPicksClosestKnownStop() {
+        val pos = stopPositions(json)
+        assertEquals(48.1927519 to 16.3552311, pos.getValue(diva))
+        val es = listOf(Entry("1", "A", "42", "ptTram", emptyList()), Entry("2", "B", "42", "ptTram", emptyList()),
+            Entry("3", "No position", "42", "ptTram", emptyList()))
+        val p = mapOf("1" to (48.20 to 16.36), "2" to (48.22 to 16.34))
+        assertEquals("1", nearestStation(es, p, 48.201, 16.361))
+        assertEquals("2", nearestStation(es, p, 48.219, 16.339))
+        assertEquals(null, nearestStation(es, emptyMap(), 48.2, 16.3))
+    }
+
     @Test fun entriesRoundTrip() {
         val es = listOf(Entry(diva, "Pilgramgasse", "U4", "ptMetro", listOf("H" to "Heiligenstadt", "R" to "Hütteldorf")))
         assertEquals(es, entriesFromJson(entriesToJson(es)))

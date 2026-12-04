@@ -1,9 +1,13 @@
 package dev.wlwidget
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,7 +37,9 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -49,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -99,6 +107,27 @@ private fun Screen() {
 
     fun move(i: Int, by: Int) = save(entries.toMutableList().apply { add(i + by, removeAt(i)) })
 
+    var nearest by remember { mutableStateOf(ctx.prefs().getBoolean("nearest", false)) }
+    fun hasBackground() = Build.VERSION.SDK_INT < 29 ||
+        ctx.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+    var background by remember { mutableStateOf(hasBackground()) }
+    fun setNearest(on: Boolean) {
+        nearest = on
+        ctx.prefs().edit().putBoolean("nearest", on).remove("hereAt").apply() // fresh fix right away
+        scope.launch { refresh(ctx) }
+    }
+    // Android 11+ opens the location settings page for "Allow all the time" instead of a dialog.
+    val askBackground = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        background = hasBackground()
+        scope.launch { refresh(ctx) }
+    }
+    val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+        if (r.values.any { it }) {
+            setNearest(true)
+            if (!hasBackground()) askBackground.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        }
+    }
+
     LaunchedEffect(picked) {
         val (diva, name) = picked ?: return@LaunchedEffect
         options = null
@@ -127,6 +156,25 @@ private fun Screen() {
                         SymbolButton("↓", "Move down", enabled = i < entries.lastIndex) { move(i, 1) }
                         SymbolButton("✕", "Remove") { save(entries.filterIndexed { j, _ -> j != i }) }
                     }
+                }
+            }
+            item {
+                ListItem(
+                    headlineContent = { Text("Nearest stop first") },
+                    supportingContent = {
+                        Text(if (nearest && !background) "Needs location set to “Allow all the time”."
+                            else "Uses your location to put the closest stop on top.")
+                    },
+                    trailingContent = { Switch(nearest, null) },
+                    modifier = Modifier.padding(top = 8.dp).toggleable(nearest, role = Role.Switch) { on ->
+                        when {
+                            !on -> setNearest(false)
+                            else -> askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                        }
+                    },
+                )
+                if (nearest && !background) {
+                    TextButton({ askBackground.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) }) { Text("Allow all the time") }
                 }
             }
             if (entries.size < MAX_ENTRIES) {
