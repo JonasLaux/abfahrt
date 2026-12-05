@@ -14,6 +14,8 @@ import kotlin.math.pow
 
 const val MAX_ENTRIES = 4
 const val TIMES_SHOWN = 3
+const val NEARBY_STOPS = 3
+const val NEARBY_METERS = 800
 
 private const val API = "https://www.wienerlinien.at/ogd_realtime/monitor"
 private val TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSZ")
@@ -22,6 +24,7 @@ private val TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSZ")
 data class Entry(val diva: String, val station: String, val line: String, val type: String, val dirs: List<Pair<String, String>>)
 data class Departure(val at: Long, val realtime: Boolean)
 data class DirTimes(val towards: String, val departures: List<Departure>)
+data class Stop(val diva: String, val name: String, val lat: Double, val lon: Double)
 
 fun Context.prefs() = getSharedPreferences("wl", Context.MODE_PRIVATE)
 fun Context.entries() = entriesFromJson(prefs().getString("entries", null))
@@ -67,23 +70,24 @@ fun lines(json: String): List<Pair<String, JSONObject>> {
     }
 }
 
-/** (lat, lon) of each station's first platform in a monitor reply. */
-fun stopPositions(json: String): Map<String, Pair<Double, Double>> {
-    val monitors = JSONObject(json).optJSONObject("data")?.optJSONArray("monitors") ?: return emptyMap()
-    val out = mutableMapOf<String, Pair<Double, Double>>()
-    for (i in 0 until monitors.length()) {
-        val stop = monitors.getJSONObject(i).getJSONObject("locationStop")
-        val c = stop.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
-        out.putIfAbsent(stop.getJSONObject("properties").getString("name"), c.getDouble(1) to c.getDouble(0))
-    }
-    return out
-}
+/** Every stop in the bundled list. Read once per process: about 2,000 rows. */
+fun Context.stops(): List<Stop> = stopsCache ?: assets.open("stations.csv").bufferedReader().readLines()
+    .map { it.split(';').let { (diva, name, lat, lon) -> Stop(diva, name, lat.toDouble(), lon.toDouble()) } }.also { stopsCache = it }
+private var stopsCache: List<Stop>? = null
+
+/** Squared distance in degrees of latitude. Flat-earth is plenty within one city. */
+private fun dist2(s: Stop, lat: Double, lon: Double) = (s.lat - lat).pow(2) + ((s.lon - lon) * cos(Math.toRadians(lat))).pow(2)
 
 /** DIVA of the configured station closest to ([lat], [lon]), or null if no station has a position. */
-fun nearestStation(entries: List<Entry>, positions: Map<String, Pair<Double, Double>>, lat: Double, lon: Double): String? {
-    val k = cos(Math.toRadians(lat)) // flat-earth distance is plenty within one city
-    return entries.map { it.diva }.distinct().filter { it in positions }
-        .minByOrNull { d -> positions.getValue(d).let { (a, b) -> (a - lat).pow(2) + ((b - lon) * k).pow(2) } }
+fun nearestStation(entries: List<Entry>, stops: List<Stop>, lat: Double, lon: Double): String? {
+    val divas = entries.map { it.diva }.toSet()
+    return stops.filter { it.diva in divas }.minByOrNull { dist2(it, lat, lon) }?.diva
+}
+
+/** Up to [NEARBY_STOPS] stops within [NEARBY_METERS] of ([lat], [lon]), closest first. */
+fun nearbyStops(stops: List<Stop>, lat: Double, lon: Double): List<Stop> {
+    val max = (NEARBY_METERS / 111_320.0).pow(2) // metres per degree of latitude
+    return stops.filter { dist2(it, lat, lon) <= max }.sortedBy { dist2(it, lat, lon) }.take(NEARBY_STOPS)
 }
 
 /** Departures per direction of [e], merged across platforms and sorted. */
@@ -101,9 +105,9 @@ fun departures(all: List<Pair<String, JSONObject>>, e: Entry): List<DirTimes> {
     }
 }
 
-/** Every line serving station [diva], each with all its directions, for the setup screen. */
-fun lineOptions(json: String, diva: String, station: String): List<Entry> =
-    lines(json).filter { it.first == diva }.map { it.second }.groupBy { it.getString("name") }.map { (name, ls) ->
+/** Every line serving station [diva], each with all its directions: for the setup screen and nearby stops. */
+fun lineOptions(all: List<Pair<String, JSONObject>>, diva: String, station: String): List<Entry> =
+    all.filter { it.first == diva }.map { it.second }.groupBy { it.getString("name") }.map { (name, ls) ->
         Entry(diva, station, name, ls.first().optString("type"),
             ls.map { it.optString("direction") to it.optString("towards").trim() }.distinctBy { it.first })
     }

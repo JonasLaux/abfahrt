@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -69,20 +70,41 @@ import kotlin.coroutines.resume
 private val NOW = longPreferencesKey("now")
 private const val TICK = "dev.wlwidget.TICK"
 
+/** The widget kinds in the picker. Each has its own receiver, so one home screen can mix them. */
+enum class Mode { PINNED, NEARBY, BOTH }
+
+private val RECEIVERS = listOf(WidgetReceiver::class.java, NearbyReceiver::class.java, BothReceiver::class.java)
+
+private fun widgetCount(ctx: Context, receivers: List<Class<*>>) =
+    AppWidgetManager.getInstance(ctx).let { am -> receivers.sumOf { am.getAppWidgetIds(ComponentName(ctx, it)).size } }
+
+fun hasNearbyWidget(ctx: Context) = widgetCount(ctx, RECEIVERS.drop(1)) > 0
+
+private fun modeOf(ctx: Context, appWidgetId: Int) =
+    when (AppWidgetManager.getInstance(ctx).getAppWidgetInfo(appWidgetId)?.provider?.className) {
+        NearbyReceiver::class.java.name -> Mode.NEARBY
+        BothReceiver::class.java.name -> Mode.BOTH
+        else -> Mode.PINNED
+    }
+
 /** Fetches live data (at most every 15 s, the API's fair-use limit) and redraws every widget. */
 suspend fun refresh(ctx: Context, force: Boolean = false) = withContext(Dispatchers.IO) {
     val p = ctx.prefs()
-    val entries = ctx.entries()
     val now = System.currentTimeMillis()
-    if (entries.isNotEmpty() && (force || now - p.getLong("fetchedAt", 0) >= 15_000)) {
-        // On failure the old data stays and the footer's time shows how stale it is.
-        runCatching { fetchMonitor(entries.map { it.diva }.toSet()) }
-            .onSuccess { p.edit().putString("snapshot", it).putLong("fetchedAt", now).apply() }
-    }
+    val wantsNearby = hasNearbyWidget(ctx)
     // At most one location attempt every 2 minutes, failed ones included, keeps battery use and redraw delays low.
-    if (p.getBoolean("nearest", false) && now - p.getLong("hereAt", 0) >= 120_000) {
+    if ((wantsNearby || p.getBoolean("nearest", false)) && now - p.getLong("hereAt", 0) >= 120_000) {
         p.edit().putLong("hereAt", now).apply()
         currentLocation(ctx)?.let { p.edit().putFloat("lat", it.latitude.toFloat()).putFloat("lon", it.longitude.toFloat()).apply() }
+    }
+    val nearby = if (!wantsNearby || !p.contains("lat")) ""
+        else nearbyStops(ctx.stops(), p.getFloat("lat", 0f).toDouble(), p.getFloat("lon", 0f).toDouble()).joinToString(",") { it.diva }
+    val divas = ctx.entries().map { it.diva }.toSet() + nearby.split(',').filter { it.isNotEmpty() }
+    val moved = nearby != p.getString("nearby", "") // new nearby stops need data now, not in 15 s
+    if (divas.isNotEmpty() && (force || moved || now - p.getLong("fetchedAt", 0) >= 15_000)) {
+        // On failure the old data stays and the footer's time shows how stale it is.
+        runCatching { fetchMonitor(divas) }
+            .onSuccess { p.edit().putString("snapshot", it).putLong("fetchedAt", now).putString("nearby", nearby).apply() }
     }
     for (id in GlanceAppWidgetManager(ctx).getGlanceIds(DeparturesWidget::class.java)) {
         updateAppWidgetState(ctx, id) { it[NOW] = now } // state change forces a redraw with fresh countdowns
@@ -93,8 +115,9 @@ suspend fun refresh(ctx: Context, force: Boolean = false) = withContext(Dispatch
 class DeparturesWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Exact
 
-    override suspend fun provideGlance(context: Context, id: GlanceId) = provideContent {
-        GlanceTheme { Content(context, currentState(NOW) ?: System.currentTimeMillis()) }
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val mode = modeOf(context, GlanceAppWidgetManager(context).getAppWidgetId(id))
+        provideContent { GlanceTheme { Content(context, mode, currentState(NOW) ?: System.currentTimeMillis()) } }
     }
 }
 
@@ -102,7 +125,8 @@ class RefreshAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) = refresh(context)
 }
 
-class WidgetReceiver : GlanceAppWidgetReceiver() {
+/** Pinned stops only. Keeps its original name so widgets placed before the other kinds existed stay put. */
+open class WidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = DeparturesWidget()
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
@@ -110,11 +134,12 @@ class WidgetReceiver : GlanceAppWidgetReceiver() {
         // Non-wakeup alarm: Android holds it while the screen is off and fires it as soon as the
         // screen comes on, so this gives "every minute while on, plus right after unlock" at no battery cost.
         alarms(context).setRepeating(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime(), 60_000, tick(context))
+        context.sendBroadcast(Intent(context, WidgetReceiver::class.java).setAction(TICK)) // the alarm is inexact; a new nearby widget needs stops now
     }
 
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
-        alarms(context).cancel(tick(context))
+        if (widgetCount(context, RECEIVERS) == 0) alarms(context).cancel(tick(context)) // the alarm is shared by all kinds
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -134,30 +159,53 @@ class WidgetReceiver : GlanceAppWidgetReceiver() {
     )
 }
 
+class NearbyReceiver : WidgetReceiver()
+class BothReceiver : WidgetReceiver()
+
 @Composable
-private fun Content(ctx: Context, now: Long) {
+private fun Content(ctx: Context, mode: Mode, now: Long) {
     val p = ctx.prefs()
-    val entries = ctx.entries()
+    val entries = if (mode == Mode.NEARBY) emptyList() else ctx.entries()
     val snapshot = p.getString("snapshot", null)
     val fetchedAt = p.getLong("fetchedAt", 0)
     val muted = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp)
+    val located = p.contains("lat")
+    val lat = p.getFloat("lat", 0f).toDouble()
+    val lon = p.getFloat("lon", 0f).toDouble()
+    val all = lines(snapshot ?: "{}") // parse once per redraw
+
+    // Without permission the last position would freeze the widget in a place you left long ago.
+    val hasLocation = ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val near = if (mode == Mode.NEARBY || !p.getBoolean("nearest", false) || !located || !hasLocation) null
+        else nearestStation(entries, ctx.stops(), lat, lon)
+    // Each station once, as (rows, from location). Pinned come first so they are always visible.
+    val pinned = entries.sortedBy { it.diva != near }.groupBy { it.diva }.values.map { it to false } // keeps first-seen order
+    val names = if (mode == Mode.PINNED) emptyMap() else ctx.stops().associate { it.diva to it.name }
+    val nearby = if (mode == Mode.PINNED || !hasLocation) emptyList() else p.getString("nearby", "")!!.split(',')
+        .filter { d -> d.isNotEmpty() && entries.none { it.diva == d } }
+        .map { d -> lineOptions(all, d, names[d] ?: d).sortedBy { rank(it.type) } to true }.filter { it.first.isNotEmpty() }
+    val empty = when {
+        pinned.isNotEmpty() || nearby.isNotEmpty() -> null
+        mode == Mode.PINNED -> "Tap to add stops"
+        !hasLocation -> "Tap to allow location"
+        !located -> "Finding stops near you…"
+        snapshot == null -> "Loading…"
+        else -> "No departures within $NEARBY_METERS m"
+    }
 
     Column(
         GlanceModifier.fillMaxSize().background(GlanceTheme.colors.widgetBackground).cornerRadius(24.dp)
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 10.dp)
-            .clickable(if (entries.isEmpty()) actionStartActivity<ConfigActivity>() else actionRunCallback<RefreshAction>()),
+            .clickable(if (empty?.startsWith("Tap") == true) actionStartActivity<ConfigActivity>() else actionRunCallback<RefreshAction>()),
     ) {
-        if (entries.isEmpty()) {
-            Text("Tap to add stops", style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp))
+        if (empty != null) {
+            Text(empty, style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp))
         } else {
-            val all = lines(snapshot ?: "{}") // parse once per redraw
-            val near = if (!p.getBoolean("nearest", false) || !p.contains("lat")) null
-                else nearestStation(entries, stopPositions(snapshot ?: "{}"), p.getFloat("lat", 0f).toDouble(), p.getFloat("lon", 0f).toDouble())
             // Laid out like a platform display: each station once, then one row per line and direction.
             // Only whole rows that fit are shown, so small sizes drop rows instead of clipping them.
             var room = LocalSize.current.height - 22.dp - 16.dp
-            val groups = entries.sortedBy { it.diva != near }.groupBy { it.diva }.values // keeps first-seen order
-            for ((i, group) in groups.withIndex()) {
+            for ((i, g) in (pinned + nearby).withIndex()) {
+                val (group, fromLocation) = g
                 val isNear = group[0].diva == near
                 var budget = room - 26.dp - (if (isNear) 12.dp else if (i > 0) 6.dp else 0.dp)
                 val shown = mutableListOf<Entry>()
@@ -168,7 +216,7 @@ private fun Content(ctx: Context, now: Long) {
                 }
                 if (shown.isEmpty()) break
                 room = budget
-                Station(shown, all, now, isNear, dim = near != null && !isNear, first = i == 0)
+                Station(shown, all, now, isNear, dim = near != null && !isNear && !fromLocation, first = i == 0, fromLocation)
                 if (shown.size < group.size) break
             }
         }
@@ -178,9 +226,15 @@ private fun Content(ctx: Context, now: Long) {
     }
 }
 
-/** One station: a bold header with a pin, then its rows. The nearest station sits in a highlighted card. */
+/** Subway, then train, then tram, then the rest, so a small widget keeps the fastest lines at a busy stop. */
+private fun rank(type: String) = listOf("ptMetro", "ptTrainS", "ptTram").indexOfFirst { type.startsWith(it) }.let { if (it < 0) 3 else it }
+
+/**
+ * One station: a bold header with a pin, or an arrow for stops found by location, then its rows.
+ * The nearest pinned station sits in a highlighted card.
+ */
 @Composable
-private fun Station(group: List<Entry>, all: List<Pair<String, JSONObject>>, now: Long, isNear: Boolean, dim: Boolean, first: Boolean) {
+private fun Station(group: List<Entry>, all: List<Pair<String, JSONObject>>, now: Long, isNear: Boolean, dim: Boolean, first: Boolean, fromLocation: Boolean) {
     val c = GlanceTheme.colors
     val headColor = if (dim) c.onSurfaceVariant else c.onSurface
     // The nearest station is always first, so its card needs no top gap.
@@ -189,7 +243,7 @@ private fun Station(group: List<Entry>, all: List<Pair<String, JSONObject>>, now
     else GlanceModifier.fillMaxWidth().padding(top = if (first) 0.dp else 6.dp)
     Column(box) {
         Row(GlanceModifier.fillMaxWidth().height(22.dp), verticalAlignment = Alignment.CenterVertically) {
-            Image(ImageProvider(R.drawable.ic_pin), null, GlanceModifier.size(16.dp), colorFilter = ColorFilter.tint(headColor))
+            Image(ImageProvider(if (fromLocation) R.drawable.ic_near else R.drawable.ic_pin), null, GlanceModifier.size(16.dp), colorFilter = ColorFilter.tint(headColor))
             Spacer(GlanceModifier.width(6.dp))
             Text(group[0].station, GlanceModifier.defaultWeight(), TextStyle(color = headColor, fontWeight = FontWeight.Bold, fontSize = 15.sp), maxLines = 1)
             if (isNear) {

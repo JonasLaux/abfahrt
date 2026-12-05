@@ -89,9 +89,7 @@ private fun norm(s: String) = s.lowercase().replace("ß", "ss")
 private fun Screen() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val stations = remember {
-        ctx.assets.open("stations.csv").bufferedReader().readLines().map { it.split(';', limit = 2).let { (diva, name) -> diva to name } }
-    }
+    val stations = remember { ctx.stops().map { it.diva to it.name } }
     var entries by remember { mutableStateOf(ctx.entries()) }
     var query by remember { mutableStateOf("") }
     var picked by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -108,31 +106,35 @@ private fun Screen() {
     fun move(i: Int, by: Int) = save(entries.toMutableList().apply { add(i + by, removeAt(i)) })
 
     var nearest by remember { mutableStateOf(ctx.prefs().getBoolean("nearest", false)) }
-    fun hasBackground() = Build.VERSION.SDK_INT < 29 ||
-        ctx.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
-    var background by remember { mutableStateOf(hasBackground()) }
-    fun setNearest(on: Boolean) {
-        nearest = on
-        ctx.prefs().edit().putBoolean("nearest", on).remove("hereAt").apply() // fresh fix right away
+    val nearbyWidget = remember { hasNearbyWidget(ctx) }
+    fun granted(p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+    // Background location only exists from Android 10.
+    fun hasLocation() = granted(Manifest.permission.ACCESS_COARSE_LOCATION) &&
+        (Build.VERSION.SDK_INT < 29 || granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+    var located by remember { mutableStateOf(hasLocation()) }
+    fun locationChanged() {
+        located = hasLocation()
+        ctx.prefs().edit().remove("hereAt").apply() // fresh fix right away
         scope.launch { refresh(ctx) }
     }
     // Android 11+ opens the location settings page for "Allow all the time" instead of a dialog.
-    val askBackground = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        background = hasBackground()
-        scope.launch { refresh(ctx) }
-    }
+    val askBackground = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { locationChanged() }
     val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
-        if (r.values.any { it }) {
-            setNearest(true)
-            if (!hasBackground()) askBackground.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-        }
+        if (r.values.any { it } && !hasLocation()) askBackground.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) else locationChanged()
+    }
+    fun allowLocation() = if (granted(Manifest.permission.ACCESS_COARSE_LOCATION)) askBackground.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        else askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    fun setNearest(on: Boolean) {
+        nearest = on
+        ctx.prefs().edit().putBoolean("nearest", on).apply()
+        if (on && !located) allowLocation() else locationChanged()
     }
 
     LaunchedEffect(picked) {
         val (diva, name) = picked ?: return@LaunchedEffect
         options = null
         failed = false
-        runCatching { withContext(Dispatchers.IO) { lineOptions(fetchMonitor(listOf(diva)), diva, name) } }
+        runCatching { withContext(Dispatchers.IO) { lineOptions(lines(fetchMonitor(listOf(diva))), diva, name) } }
             .onSuccess { options = it }.onFailure { failed = true }
     }
 
@@ -141,7 +143,7 @@ private fun Screen() {
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = pad.calculateTopPadding() + 8.dp, bottom = pad.calculateBottomPadding() + 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item { Text("On your widget · ${entries.size} of $MAX_ENTRIES", style = MaterialTheme.typography.titleSmall) }
+            item { Text("Pinned stops · ${entries.size} of $MAX_ENTRIES", style = MaterialTheme.typography.titleSmall) }
             if (entries.isEmpty()) item { Text("Nothing yet. Add a stop below.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             itemsIndexed(entries) { i, e ->
                 Card {
@@ -161,21 +163,16 @@ private fun Screen() {
             item {
                 ListItem(
                     headlineContent = { Text("Nearest stop first") },
-                    supportingContent = {
-                        Text(if (nearest && !background) "Needs location set to “Allow all the time”."
-                            else "Uses your location to put the closest stop on top.")
-                    },
+                    supportingContent = { Text("Uses your location to put the closest pinned stop on top.") },
                     trailingContent = { Switch(nearest, null) },
-                    modifier = Modifier.padding(top = 8.dp).toggleable(nearest, role = Role.Switch) { on ->
-                        when {
-                            !on -> setNearest(false)
-                            else -> askLocation.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-                        }
-                    },
+                    modifier = Modifier.padding(top = 8.dp).toggleable(nearest, role = Role.Switch) { setNearest(it) },
                 )
-                if (nearest && !background) {
-                    TextButton({ askBackground.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) }) { Text("Allow all the time") }
+                if ((nearest || nearbyWidget) && !located) {
+                    Text("Needs location set to “Allow all the time”.", color = MaterialTheme.colorScheme.error)
+                    TextButton({ allowLocation() }) { Text("Allow location") }
                 }
+                Text("For stops near you wherever you are, add the “Stops near you” or “Pinned and near you” widget from your home screen.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (entries.size < MAX_ENTRIES) {
                 item {

@@ -10,12 +10,12 @@ class DataTest {
     private val diva = "60201018"
 
     @Test fun lineOptionsListEachLineWithItsDirections() {
-        val opts = lineOptions(json, diva, "Pilgramgasse").associateBy { it.line }
+        val opts = lineOptions(lines(json), diva, "Pilgramgasse").associateBy { it.line }
         assertEquals(listOf("H" to "Heiligenstadt", "R" to "Hütteldorf"), opts.getValue("U4").dirs)
         assertEquals("ptMetro", opts.getValue("U4").type)
         // 12A serves two platforms in one direction: listed once
         assertEquals(listOf("R" to "Schmelz, Gablenzgasse"), opts.getValue("12A").dirs)
-        assertTrue(lineOptions(json, "999", "x").isEmpty())
+        assertTrue(lineOptions(lines(json), "999", "x").isEmpty())
     }
 
     @Test fun departuresMergePlatformsSortAndKeepDirectionOrder() {
@@ -42,14 +42,27 @@ class DataTest {
     }
 
     @Test fun nearestStationPicksClosestKnownStop() {
-        val pos = stopPositions(json)
-        assertEquals(48.1927519 to 16.3552311, pos.getValue(diva))
         val es = listOf(Entry("1", "A", "42", "ptTram", emptyList()), Entry("2", "B", "42", "ptTram", emptyList()),
             Entry("3", "No position", "42", "ptTram", emptyList()))
-        val p = mapOf("1" to (48.20 to 16.36), "2" to (48.22 to 16.34))
-        assertEquals("1", nearestStation(es, p, 48.201, 16.361))
-        assertEquals("2", nearestStation(es, p, 48.219, 16.339))
-        assertEquals(null, nearestStation(es, emptyMap(), 48.2, 16.3))
+        val stops = listOf(Stop("1", "A", 48.20, 16.36), Stop("2", "B", 48.22, 16.34), Stop("9", "Not pinned", 48.219, 16.339))
+        assertEquals("1", nearestStation(es, stops, 48.201, 16.361))
+        assertEquals("2", nearestStation(es, stops, 48.219, 16.339))
+        assertEquals(null, nearestStation(es, emptyList(), 48.2, 16.3))
+    }
+
+    @Test fun nearbyStopsAreClosestFirstAndWithinRange() {
+        // ~0.001° of latitude is 111 m; 0.01° is 1.1 km, beyond range.
+        val stops = listOf(Stop("far", "", 48.21, 16.36), Stop("b", "", 48.202, 16.36), Stop("a", "", 48.2005, 16.36),
+            Stop("c", "", 48.2, 16.3655), Stop("d", "", 48.197, 16.36))
+        assertEquals(listOf("a", "b", "d"), nearbyStops(stops, 48.2, 16.36).map { it.diva })
+        assertEquals(emptyList<Stop>(), nearbyStops(stops, 47.0, 15.0))
+    }
+
+    @Test fun bundledStopsHavePositionsInVienna() {
+        val rows = java.io.File("src/main/assets/stations.csv").readLines().map { it.split(';') }
+        assertTrue(rows.size > 1000 && rows.all { it.size == 4 })
+        // The source data places 3 Vienna stops in Lower Austria; they just never show as nearby.
+        assertEquals(3, rows.count { it[2].toDouble() !in 47.9..48.4 || it[3].toDouble() !in 16.1..16.7 })
     }
 
     @Test fun entriesRoundTrip() {

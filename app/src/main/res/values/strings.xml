@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">Abfahrt</string>
-    <string name="widget_description">Next departures for your Vienna stops</string>
+    <string name="widget_description">Next departures in Vienna</string>
+    <string name="widget_pinned">Abfahrt · Pinned stops</string>
+    <string name="widget_nearby">Abfahrt · Stops near you</string>
+    <string name="widget_both">Abfahrt · Pinned and near you</string>
 </resources>
