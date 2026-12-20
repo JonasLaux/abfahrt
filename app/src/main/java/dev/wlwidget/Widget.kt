@@ -16,9 +16,15 @@ import android.os.CancellationSignal
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
@@ -58,17 +64,23 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 import kotlin.coroutines.resume
 
-private val NOW = longPreferencesKey("now")
+private val REDRAW = longPreferencesKey("redraw")
 private const val TICK = "dev.wlwidget.TICK"
+private const val ROLLOVER = "dev.wlwidget.ROLLOVER"
+private const val TAP_INTERVAL_MS = 10_000L
+private const val REQUEST_INTERVAL_MS = 15_000L
+private val refreshLock = Mutex()
 
 /** The widget kinds in the picker. Each has its own receiver, so one home screen can mix them. */
 enum class Mode { PINNED, NEARBY, BOTH }
@@ -87,43 +99,82 @@ private fun modeOf(ctx: Context, appWidgetId: Int) =
         else -> Mode.PINNED
     }
 
-/** Fetches live data (at most every 15 s, the API's fair-use limit) and redraws every widget. */
+/** Automatic updates and taps share one request and one snapshot across all widget kinds. */
 suspend fun refresh(ctx: Context, force: Boolean = false) = withContext(Dispatchers.IO) {
+    refreshLock.withLock { updateSnapshot(ctx, force) }
+    redraw(ctx)
+}
+
+private suspend fun redraw(ctx: Context, widgetId: Int? = null) {
+    val manager = GlanceAppWidgetManager(ctx)
+    for (id in manager.getGlanceIds(DeparturesWidget::class.java)) {
+        if (widgetId != null && manager.getAppWidgetId(id) != widgetId) continue
+        updateAppWidgetState(ctx, id) { it[REDRAW] = System.currentTimeMillis() }
+        DeparturesWidget().update(ctx, id)
+    }
+}
+
+private suspend fun updateSnapshot(ctx: Context, force: Boolean) {
     val p = ctx.prefs()
     val now = System.currentTimeMillis()
     val wantsNearby = hasNearbyWidget(ctx)
     // At most one location attempt every 2 minutes, failed ones included, keeps battery use and redraw delays low.
     if ((wantsNearby || p.getBoolean("nearest", false)) && now - p.getLong("hereAt", 0) >= 120_000) {
-        p.edit().putLong("hereAt", now).apply()
-        currentLocation(ctx)?.let { p.edit().putFloat("lat", it.latitude.toFloat()).putFloat("lon", it.longitude.toFloat()).apply() }
+        p.edit { putLong("hereAt", now) }
+        currentLocation(ctx)?.let { p.edit { putFloat("lat", it.latitude.toFloat()).putFloat("lon", it.longitude.toFloat()) } }
     }
     val nearby = if (!wantsNearby || !p.contains("lat")) ""
         else nearbyStops(ctx.stops(), p.getFloat("lat", 0f).toDouble(), p.getFloat("lon", 0f).toDouble()).joinToString(",") { it.diva }
     val divas = ctx.entries().map { it.diva }.toSet() + nearby.split(',').filter { it.isNotEmpty() }
-    val moved = nearby != p.getString("nearby", "") // new nearby stops need data now, not in 15 s
-    if (divas.isNotEmpty() && (force || moved || now - p.getLong("fetchedAt", 0) >= 15_000)) {
-        // On failure the old data stays and the footer's time shows how stale it is.
-        runCatching { fetchMonitor(divas) }
-            .onSuccess { p.edit().putString("snapshot", it).putLong("fetchedAt", now).putString("nearby", nearby).apply() }
-    }
-    for (id in GlanceAppWidgetManager(ctx).getGlanceIds(DeparturesWidget::class.java)) {
-        updateAppWidgetState(ctx, id) { it[NOW] = now } // state change forces a redraw with fresh countdowns
-        DeparturesWidget().update(ctx, id)
-    }
+    if (divas.isEmpty()) return
+    val elapsed = SystemClock.elapsedRealtime()
+    val moved = nearby != p.getString("requestedNearby", p.getString("nearby", ""))
+    if (!force && !moved && remainingMs(p.getLong("lastRequest", -1), elapsed, REQUEST_INTERVAL_MS) > 0) return
+    // Count failed attempts too, but only replace the snapshot and its timestamp on success.
+    p.edit { putLong("lastRequest", elapsed).putString("requestedNearby", nearby) }
+    runCatching { fetchMonitor(divas) }
+        .onSuccess {
+            p.edit {
+                putString("snapshot", it).putLong("fetchedAt", System.currentTimeMillis()).putString("nearby", nearby)
+                remove("refreshFailed")
+            }
+        }
+        .onFailure { p.edit { putBoolean("refreshFailed", true) } }
 }
 
 class DeparturesWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val mode = modeOf(context, GlanceAppWidgetManager(context).getAppWidgetId(id))
-        provideContent { GlanceTheme { Content(context, mode, currentState(NOW) ?: System.currentTimeMillis()) } }
+        val widgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
+        val mode = modeOf(context, widgetId)
+        provideContent {
+            GlanceTheme {
+                currentState(REDRAW) // Invalidate on new data. Always render against the actual clock.
+                Content(context, widgetId, mode, System.currentTimeMillis())
+            }
+        }
     }
 }
 
 class RefreshAction : ActionCallback {
-    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) = refresh(context)
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        // Reserve the tap before any location or network work. Rejected taps never restart the cooldown.
+        synchronized(RefreshAction::class.java) {
+            val p = context.prefs()
+            val now = SystemClock.elapsedRealtime()
+            if (remainingMs(p.getLong("lastTap", -1), now, TAP_INTERVAL_MS) > 0) return
+            p.edit { putLong("lastTap", now) }
+        }
+        redraw(context) // Show the cooldown even if fetching takes a while.
+        refresh(context)
+    }
 }
+
+private fun rollover(ctx: Context, widgetId: Int) = PendingIntent.getBroadcast(
+    ctx, widgetId, Intent(ctx, WidgetReceiver::class.java).setAction(ROLLOVER)
+        .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId), PendingIntent.FLAG_IMMUTABLE,
+)
 
 /** Pinned stops only. Keeps its original name so widgets placed before the other kinds existed stay put. */
 open class WidgetReceiver : GlanceAppWidgetReceiver() {
@@ -142,13 +193,21 @@ open class WidgetReceiver : GlanceAppWidgetReceiver() {
         if (widgetCount(context, RECEIVERS) == 0) alarms(context).cancel(tick(context)) // the alarm is shared by all kinds
     }
 
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        appWidgetIds.forEach { alarms(context).cancel(rollover(context, it)) }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != TICK) return super.onReceive(context, intent)
-        // The alarm can still fire with the screen off if something else keeps the phone awake.
-        if (!context.getSystemService(PowerManager::class.java).isInteractive) return
+        if (intent.action != TICK && intent.action != ROLLOVER) return super.onReceive(context, intent)
+        // A pending rollover can retire a countdown while the screen is off, without fetching or rearming.
+        if (intent.action == TICK && !context.getSystemService(PowerManager::class.java).isInteractive) return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            try { refresh(context) } finally { pending.finish() }
+            try {
+                if (intent.action == TICK) refresh(context)
+                else redraw(context, intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1))
+            } finally { pending.finish() }
         }
     }
 
@@ -163,12 +222,11 @@ class NearbyReceiver : WidgetReceiver()
 class BothReceiver : WidgetReceiver()
 
 @Composable
-private fun Content(ctx: Context, mode: Mode, now: Long) {
+private fun Content(ctx: Context, widgetId: Int, mode: Mode, renderedAt: Long) {
     val p = ctx.prefs()
     val entries = if (mode == Mode.NEARBY) emptyList() else ctx.entries()
     val snapshot = p.getString("snapshot", null)
     val fetchedAt = p.getLong("fetchedAt", 0)
-    val muted = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp)
     val located = p.contains("lat")
     val lat = p.getFloat("lat", 0f).toDouble()
     val lon = p.getFloat("lon", 0f).toDouble()
@@ -193,18 +251,38 @@ private fun Content(ctx: Context, mode: Mode, now: Long) {
         else -> "No departures within $NEARBY_METERS m"
     }
 
+    val setup = empty?.startsWith("Tap") == true
+    val refresh = actionRunCallback<RefreshAction>()
+    val tappedAt = p.getLong("lastTap", -1)
+    val groups = pinned + nearby
+    val times = groups.flatMap { it.first }.associateWith { departures(all, it) }
     Column(
         GlanceModifier.fillMaxSize().background(GlanceTheme.colors.widgetBackground).cornerRadius(24.dp)
-            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 10.dp)
-            .clickable(if (empty?.startsWith("Tap") == true) actionStartActivity<ConfigActivity>() else actionRunCallback<RefreshAction>()),
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp)
+            .clickable(if (setup) actionStartActivity<ConfigActivity>() else refresh),
     ) {
+        var now by remember(renderedAt) { mutableLongStateOf(renderedAt) }
+        val cooldown = remainingMs(tappedAt, SystemClock.elapsedRealtime(), TAP_INTERVAL_MS)
+        val next = times.values.flatten().mapNotNull { nextChange(upcoming(it, now), now) }.minOrNull()
+        val readyAt = if (cooldown > 0) System.currentTimeMillis() + cooldown else null
+        val deadline = listOfNotNull(next, readyAt).minOrNull()
+        // One clock for all rows. Keep a non-waking fallback if Glance ends the composition.
+        LaunchedEffect(deadline, now) {
+            val alarms = ctx.getSystemService(AlarmManager::class.java)
+            val intent = rollover(ctx, widgetId)
+            if (deadline != null && ctx.getSystemService(PowerManager::class.java).isInteractive) {
+                alarms.set(AlarmManager.RTC, deadline, intent)
+                delay(deadline - System.currentTimeMillis())
+                now = System.currentTimeMillis()
+            } else alarms.cancel(intent)
+        }
         if (empty != null) {
             Text(empty, style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp))
         } else {
             // Laid out like a platform display: each station once, then one row per line and direction.
             // Only whole rows that fit are shown, so small sizes drop rows instead of clipping them.
-            var room = LocalSize.current.height - 22.dp - 16.dp
-            for ((i, g) in (pinned + nearby).withIndex()) {
+            var room = LocalSize.current.height - 14.dp - 24.dp
+            for ((i, g) in groups.withIndex()) {
                 val (group, fromLocation) = g
                 val isNear = group[0].diva == near
                 var budget = room - 26.dp - (if (isNear) 12.dp else if (i > 0) 6.dp else 0.dp)
@@ -216,13 +294,31 @@ private fun Content(ctx: Context, mode: Mode, now: Long) {
                 }
                 if (shown.isEmpty()) break
                 room = budget
-                Station(shown, all, now, isNear, dim = near != null && !isNear && !fromLocation, first = i == 0, fromLocation)
+                Station(shown, times, now, isNear, dim = near != null && !isNear && !fromLocation, first = i == 0, fromLocation)
                 if (shown.size < group.size) break
             }
         }
         Spacer(GlanceModifier.defaultWeight())
-        val updated = if (fetchedAt == 0L) "Loading…" else "Minutes · updated " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(fetchedAt))
-        Text(if (fetchedAt > 0 && now - fetchedAt > 180_000) "$updated · offline" else updated, style = muted)
+        if (!setup) RefreshFooter(cooldown > 0, fetchedAt, now, p.getBoolean("refreshFailed", false))
+    }
+}
+
+@Composable
+private fun RefreshFooter(coolingDown: Boolean, fetchedAt: Long, now: Long, failed: Boolean) {
+    val muted = GlanceTheme.colors.onSurfaceVariant
+    val status = when {
+        coolingDown && failed -> "Couldn't refresh · Try again soon"
+        coolingDown && now - fetchedAt in 0 until (REQUEST_INTERVAL_MS + TAP_INTERVAL_MS) -> "Up to date · Please wait"
+        coolingDown -> "Refreshing…"
+        fetchedAt == 0L -> if (failed) "Couldn't refresh" else "Refresh"
+        else -> "Minutes · updated " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(fetchedAt)) +
+            if (now - fetchedAt > 180_000) " · offline" else ""
+    }
+    Row(GlanceModifier.fillMaxWidth().height(24.dp).clickable(actionRunCallback<RefreshAction>()), verticalAlignment = Alignment.CenterVertically) {
+        Image(ImageProvider(R.drawable.ic_refresh), "Refresh departures", GlanceModifier.size(20.dp),
+            colorFilter = ColorFilter.tint(if (coolingDown) muted else GlanceTheme.colors.primary))
+        Spacer(GlanceModifier.width(6.dp))
+        Text(status, style = TextStyle(color = muted, fontSize = 11.sp), maxLines = 1)
     }
 }
 
@@ -234,7 +330,7 @@ private fun rank(type: String) = listOf("ptMetro", "ptTrainS", "ptTram").indexOf
  * The nearest pinned station sits in a highlighted card.
  */
 @Composable
-private fun Station(group: List<Entry>, all: List<Pair<String, JSONObject>>, now: Long, isNear: Boolean, dim: Boolean, first: Boolean, fromLocation: Boolean) {
+private fun Station(group: List<Entry>, times: Map<Entry, List<DirTimes>>, now: Long, isNear: Boolean, dim: Boolean, first: Boolean, fromLocation: Boolean) {
     val c = GlanceTheme.colors
     val headColor = if (dim) c.onSurfaceVariant else c.onSurface
     // The nearest station is always first, so its card needs no top gap.
@@ -256,7 +352,7 @@ private fun Station(group: List<Entry>, all: List<Pair<String, JSONObject>>, now
             }
         }
         Spacer(GlanceModifier.height(4.dp))
-        group.forEach { e -> departures(all, e).forEach { DepartureRow(e, it, now) } }
+        group.forEach { e -> times.getValue(e).forEach { DepartureRow(e, it, now) } }
     }
 }
 

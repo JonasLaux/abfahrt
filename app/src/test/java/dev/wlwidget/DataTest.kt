@@ -41,6 +41,46 @@ class DataTest {
         assertEquals(listOf(0, 0, 2), up.map { minutes(it.at, now) })
     }
 
+    @Test fun sameSnapshotCountsDownAndPromotesTheFollowingTrain() {
+        val now = 1_000_000_000L
+        val first = Departure(now + 242_000, true)
+        val second = Departure(now + 608_000, false)
+        val d = DirTimes("x", listOf(first, second))
+        assertEquals(4, minutes(first.at, now))
+        val change = nextChange(upcoming(d, now), now)!!
+        assertEquals(now + 2_001, change)
+        assertEquals(4, minutes(first.at, change - 1))
+        assertEquals(3, minutes(first.at, change))
+        assertEquals(2, minutes(first.at, change + 60_000))
+        assertEquals(1, minutes(first.at, first.at - 60_000))
+        assertEquals(first.at - 59_999, nextChange(listOf(first), first.at - 60_000))
+        assertEquals(0, minutes(first.at, first.at - 59_999))
+        assertEquals(first.at + 30_001, nextChange(listOf(first), first.at - 59_999))
+        assertEquals(first, upcoming(d, first.at + 30_000).first())
+        assertEquals(listOf(second), upcoming(d, first.at + 30_001))
+        assertEquals(null, nextChange(upcoming(d, second.at + 30_001), second.at + 30_001))
+    }
+
+    @Test fun minuteLabelsChangeAtTheirOwnBoundaries() {
+        val now = 1_000_000_000L
+        val up = listOf(120_000L, 305_000L, 420_000L).map { Departure(now + it, true) }
+        assertEquals(now + 1, nextChange(up, now))
+        assertEquals(now + 5_001, nextChange(up, now + 1))
+        assertEquals(now + 60_001, nextChange(up, now + 5_001))
+        assertEquals(now + 30_001, nextChange(listOf(Departure(now, true), Departure(now + 1_000, true)), now))
+    }
+
+    @Test fun tapCooldownIsIndependentOfTheRequestWindow() {
+        val tap = 12_345L
+        assertEquals(0L, remainingMs(-1, 200, 10_000))
+        assertEquals(10_000L, remainingMs(tap, tap, 10_000))
+        assertEquals(1L, remainingMs(tap, tap + 9_999, 10_000))
+        assertEquals(0L, remainingMs(tap, tap + 10_000, 10_000))
+        assertEquals(5_000L, remainingMs(tap, tap + 10_000, 15_000))
+        assertEquals(0L, remainingMs(tap, tap + 15_000, 15_000))
+        assertEquals(0L, remainingMs(tap, 1_000, 10_000)) // reboot
+    }
+
     @Test fun nearestStationPicksClosestKnownStop() {
         val es = listOf(Entry("1", "A", "42", "ptTram", emptyList()), Entry("2", "B", "42", "ptTram", emptyList()),
             Entry("3", "No position", "42", "ptTram", emptyList()))

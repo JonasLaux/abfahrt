@@ -10,8 +10,8 @@ A small Android home-screen widget that shows the next departures for your Vienn
 - Three widgets to pick from: **Pinned stops**, **Stops near you**, and **Pinned and near you**. Mix them on one home screen.
 - Up to 4 pinned lines, each at one station, in one direction or both.
 - Stops near you follow you around the city: the closest stops within 800 m, subway lines first.
-- The next departure is shown large and the two after it small. Live times are shown in the accent colour, timetable-only times in grey.
-- Updates about once a minute while the screen is on. It stops when the screen is off, so it barely uses battery. Tap the widget to update it right away.
+- Departures count down in whole minutes. The next one appears large and shows **now** in the final minute. The two later departures appear smaller. Live times use the accent colour, timetable-only times appear in grey.
+- The widget fetches departures about once a minute while the screen is on. Tap the refresh icon at the bottom left or anywhere on a configured widget to refresh. The icon dims during a 10-second cooldown shared by all widgets.
 - Follows your wallpaper colours and light or dark mode. A smaller widget shows fewer rows.
 
 It deliberately does nothing else: no route planning, maps, alerts or notifications.
@@ -79,8 +79,8 @@ The workflow signs with two repository secrets, `KEYSTORE_BASE64` (the keystore,
 | `ConfigActivity.kt` | The setup screen, built with Jetpack Compose and Material 3. |
 | `assets/stations.csv` | The station list with positions, bundled into the app, so search and finding nearby stops work offline. |
 
-- **One request per refresh.** All pinned and nearby stations are fetched together, and requests are at least 15 seconds apart, as the API's fair-use rule asks.
-- **Refresh only while the screen is on.** A non-waking repeating alarm fires about every minute. Android holds it while the phone sleeps and delivers it when the screen turns on, so the widget updates right after you unlock. The app also checks that the screen is on before fetching.
+- **One request for all widgets.** Pinned and nearby stations are fetched together. For the same stops, taps and automatic updates reuse data within the [15-second fair-use window](https://www.data.gv.at/katalog/dataset/cfba4373-a654-3e0b-80f8-348738169f95). The footer shows how recently the data was fetched.
+- **Local countdown.** The widget calculates when each minute label should change from the saved departure times. It switches to the following train 30 seconds after the previous one was due. These updates work offline without extra network requests.
 - **Offline.** The last good data stays on the widget. Countdowns keep running from the stored departure times, and after 3 minutes without new data the footer says "offline".
 
 ## Data

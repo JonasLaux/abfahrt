@@ -112,9 +112,25 @@ fun lineOptions(all: List<Pair<String, JSONObject>>, diva: String, station: Stri
             ls.map { it.optString("direction") to it.optString("towards").trim() }.distinctBy { it.first })
     }
 
-fun upcoming(d: DirTimes, now: Long) = d.departures.filter { it.at >= now - 30_000 }.take(TIMES_SHOWN)
+private const val GRACE_MS = 30_000L
+private const val MINUTE_MS = 60_000L
 
-fun minutes(at: Long, now: Long) = ((at - now) / 60_000).coerceAtLeast(0).toInt()
+fun upcoming(d: DirTimes, now: Long) = d.departures.filter { it.at >= now - GRACE_MS }.take(TIMES_SHOWN)
+
+fun minutes(at: Long, now: Long) = ((at - now) / MINUTE_MS).coerceAtLeast(0).toInt()
+
+/** First instant a displayed minute changes, or a train leaves the "now" grace period. */
+fun nextChange(up: List<Departure>, now: Long): Long? = up.minOfOrNull { dep ->
+    val remaining = dep.at - now
+    // At exactly 4:00 the label is still 4. It becomes 3 one millisecond later.
+    if (remaining >= MINUTE_MS) now + remaining % MINUTE_MS + 1 else dep.at + GRACE_MS + 1
+}
+
+/** Monotonic timestamps. A missing timestamp or an elapsed clock reset after reboot means no wait. */
+fun remainingMs(last: Long, now: Long, intervalMs: Long): Long {
+    if (last < 0 || last > now) return 0
+    return (intervalMs - (now - last)).coerceAtLeast(0)
+}
 
 fun lineColor(line: String, type: String) = Color(
     when (line) {
