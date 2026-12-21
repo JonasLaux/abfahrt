@@ -1,6 +1,6 @@
 # Abfahrt
 
-A small Android home-screen widget that shows the next departures for your Vienna public transport stops, live.
+Live departures for your Vienna public transport stops on the Android home screen and [supported lock screens](https://android-developers.googleblog.com/2025/03/widgets-on-lock-screen-faq.html).
 
 <p>
   <img src="docs/widget-light.png" width="420" alt="Widget in light mode: Antonigasse 42 to Schottentor in 3 minutes, Pilgramgasse U4 to Heiligenstadt now and to Hütteldorf in 2 minutes, 14A to Reumannplatz in 1 minute">
@@ -11,14 +11,16 @@ A small Android home-screen widget that shows the next departures for your Vienn
 - Up to 4 pinned lines, each at one station, in one direction or both.
 - Stops near you follow you around the city: the closest stops within 800 m, subway lines first.
 - Departures count down in whole minutes. The next one appears large and shows **now** in the final minute. The two later departures appear smaller. Live times use the accent colour, timetable-only times appear in grey.
-- The widget fetches departures about once a minute while the screen is on. Tap the refresh icon at the bottom left or anywhere on a configured widget to refresh. The icon dims during a 10-second cooldown shared by all widgets.
-- Follows your wallpaper colours and light or dark mode. A smaller widget shows fewer rows.
+- The widget fetches departures about once a minute while the screen is on. Tap anywhere on a configured widget to refresh. The refresh icon dims during a 10-second cooldown shared by all widgets.
+- Follows your wallpaper colours and light or dark mode. Narrow widgets show only the next departure per direction. If there's room for just one direction of a line, the compact view shows whichever leaves first.
 
 It deliberately does nothing else: no route planning, maps, alerts or notifications.
 
 ## Install
 
 Download `app-release.apk` from the [latest release](../../releases/latest) on your phone, open it, and allow installing from that app when Android asks. Then long-press your home screen, open **Widgets**, and add one of the **Abfahrt** widgets.
+
+If your device has a lock screen widget picker, you can add any of the three **Abfahrt** widgets there too. They share the same settings. Anyone who can see your lock screen may see your pinned or nearby stops.
 
 The near-you widgets and **Nearest stop first** need location set to "Allow all the time", because the widget updates in the background. Tap the widget or open the app to allow it.
 
@@ -79,9 +81,9 @@ The workflow signs with two repository secrets, `KEYSTORE_BASE64` (the keystore,
 | `ConfigActivity.kt` | The setup screen, built with Jetpack Compose and Material 3. |
 | `assets/stations.csv` | The station list with positions, bundled into the app, so search and finding nearby stops work offline. |
 
-- **One request for all widgets.** Pinned and nearby stations are fetched together. For the same stops, taps and automatic updates reuse data within the [15-second fair-use window](https://www.data.gv.at/katalog/dataset/cfba4373-a654-3e0b-80f8-348738169f95). The footer shows how recently the data was fetched.
+- **One request for all widgets.** Pinned and nearby stations are fetched together. For the same stops, taps and automatic updates reuse data within the [15-second fair-use window](https://www.data.gv.at/katalog/dataset/cfba4373-a654-3e0b-80f8-348738169f95). When space allows, the footer shows how recently the data was fetched.
 - **Local countdown.** The widget calculates when each minute label should change from the saved departure times. It switches to the following train 30 seconds after the previous one was due. These updates work offline without extra network requests.
-- **Offline.** The last good data stays on the widget. Countdowns keep running from the stored departure times, and after 3 minutes without new data the footer says "offline".
+- **Offline.** The last good data stays on the widget. Countdowns keep running from the stored departure times, and after 3 minutes without new data the widget says "offline".
 
 ## Data
 

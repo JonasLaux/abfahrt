@@ -80,6 +80,9 @@ private const val TICK = "dev.wlwidget.TICK"
 private const val ROLLOVER = "dev.wlwidget.ROLLOVER"
 private const val TAP_INTERVAL_MS = 10_000L
 private const val REQUEST_INTERVAL_MS = 15_000L
+private const val OFFLINE_AFTER_MS = 180_000L
+private val NARROW_WIDTH = 280.dp
+private val COMPACT_ROW_HEIGHT = 28.dp
 private val refreshLock = Mutex()
 
 /** The widget kinds in the picker. Each has its own receiver, so one home screen can mix them. */
@@ -256,10 +259,17 @@ private fun Content(ctx: Context, widgetId: Int, mode: Mode, renderedAt: Long) {
     val tappedAt = p.getLong("lastTap", -1)
     val groups = pinned + nearby
     val times = groups.flatMap { it.first }.associateWith { departures(all, it) }
+    val size = LocalSize.current
+    // Keep the normal layout wherever the first line fits, including both directions.
+    val roomForStations = size.height - 14.dp - 24.dp // padding and refresh footer
+    val firstDirections = groups.firstOrNull()?.first?.first()?.dirs?.size ?: 1
+    val short = roomForStations < stationHeader(near != null, first = true) + 32.dp * firstDirections
+    val inset = if (size.width < NARROW_WIDTH) 10.dp else 16.dp
     Column(
         GlanceModifier.fillMaxSize().background(GlanceTheme.colors.widgetBackground).cornerRadius(24.dp)
-            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp)
+            .padding(start = inset, end = inset, top = if (short) 6.dp else 10.dp, bottom = if (short) 6.dp else 4.dp)
             .clickable(if (setup) actionStartActivity<ConfigActivity>() else refresh),
+        verticalAlignment = if (short) Alignment.CenterVertically else Alignment.Top,
     ) {
         var now by remember(renderedAt) { mutableLongStateOf(renderedAt) }
         val cooldown = remainingMs(tappedAt, SystemClock.elapsedRealtime(), TAP_INTERVAL_MS)
@@ -278,14 +288,20 @@ private fun Content(ctx: Context, widgetId: Int, mode: Mode, renderedAt: Long) {
         }
         if (empty != null) {
             Text(empty, style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp))
+        } else if (short) {
+            val (group, fromLocation) = groups.first()
+            val offline = if (fetchedAt == 0L) p.getBoolean("refreshFailed", false) else now - fetchedAt > OFFLINE_AFTER_MS
+            CompactHeader(group.first().station, fromLocation || near != null, offline, cooldown > 0)
+            val slots = ((size.height - 12.dp - 20.dp) / COMPACT_ROW_HEIGHT).toInt().coerceAtLeast(1)
+            compactRows(group, times, slots, now).forEach { (e, d) -> DepartureRow(e, d, now, short = true) }
         } else {
             // Laid out like a platform display: each station once, then one row per line and direction.
             // Only whole rows that fit are shown, so small sizes drop rows instead of clipping them.
-            var room = LocalSize.current.height - 14.dp - 24.dp
+            var room = roomForStations
             for ((i, g) in groups.withIndex()) {
                 val (group, fromLocation) = g
                 val isNear = group[0].diva == near
-                var budget = room - 26.dp - (if (isNear) 12.dp else if (i > 0) 6.dp else 0.dp)
+                var budget = room - stationHeader(isNear, first = i == 0)
                 val shown = mutableListOf<Entry>()
                 for (e in group) {
                     if (32.dp * e.dirs.size > budget) break
@@ -298,8 +314,40 @@ private fun Content(ctx: Context, widgetId: Int, mode: Mode, renderedAt: Long) {
                 if (shown.size < group.size) break
             }
         }
-        Spacer(GlanceModifier.defaultWeight())
-        if (!setup) RefreshFooter(cooldown > 0, fetchedAt, now, p.getBoolean("refreshFailed", false))
+        if (!short && !setup) {
+            Spacer(GlanceModifier.defaultWeight())
+            RefreshFooter(cooldown > 0, fetchedAt, now, p.getBoolean("refreshFailed", false))
+        }
+    }
+}
+
+private fun stationHeader(isNear: Boolean, first: Boolean) = 26.dp + (if (isNear) 12.dp else if (first) 0.dp else 6.dp)
+
+@Composable
+private fun CompactHeader(station: String, useLocation: Boolean, offline: Boolean, coolingDown: Boolean) {
+    val c = GlanceTheme.colors
+    Row(GlanceModifier.fillMaxWidth().height(20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Image(ImageProvider(if (useLocation) R.drawable.ic_near else R.drawable.ic_pin), null,
+            GlanceModifier.size(14.dp), colorFilter = ColorFilter.tint(c.onSurface))
+        Spacer(GlanceModifier.width(4.dp))
+        Text(station, GlanceModifier.defaultWeight(),
+            TextStyle(color = c.onSurface, fontWeight = FontWeight.Bold, fontSize = 14.sp), maxLines = 1)
+        Text(if (offline) "offline" else "min", style = TextStyle(color = c.onSurfaceVariant, fontSize = 11.sp))
+        Spacer(GlanceModifier.width(4.dp))
+        Image(ImageProvider(R.drawable.ic_refresh), "Refresh departures", GlanceModifier.size(16.dp),
+            colorFilter = ColorFilter.tint(if (coolingDown) c.onSurfaceVariant else c.primary))
+    }
+}
+
+/** Keep line order. If only one direction fits, prefer the next train still due. */
+internal fun compactRows(group: List<Entry>, times: Map<Entry, List<DirTimes>>, slots: Int, now: Long) = buildList {
+    for (entry in group) {
+        val remaining = slots - size
+        if (remaining <= 0) break
+        val directions = times.getValue(entry)
+        val visible = if (directions.size <= remaining) directions else
+            directions.sortedBy { upcoming(it, now).firstOrNull()?.at ?: Long.MAX_VALUE }.take(remaining)
+        visible.forEach { add(entry to it) }
     }
 }
 
@@ -312,7 +360,7 @@ private fun RefreshFooter(coolingDown: Boolean, fetchedAt: Long, now: Long, fail
         coolingDown -> "Refreshing…"
         fetchedAt == 0L -> if (failed) "Couldn't refresh" else "Refresh"
         else -> "Minutes · updated " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(fetchedAt)) +
-            if (now - fetchedAt > 180_000) " · offline" else ""
+            if (now - fetchedAt > OFFLINE_AFTER_MS) " · offline" else ""
     }
     Row(GlanceModifier.fillMaxWidth().height(24.dp).clickable(actionRunCallback<RefreshAction>()), verticalAlignment = Alignment.CenterVertically) {
         Image(ImageProvider(R.drawable.ic_refresh), "Refresh departures", GlanceModifier.size(20.dp),
@@ -342,7 +390,7 @@ private fun Station(group: List<Entry>, times: Map<Entry, List<DirTimes>>, now: 
             Image(ImageProvider(if (fromLocation) R.drawable.ic_near else R.drawable.ic_pin), null, GlanceModifier.size(16.dp), colorFilter = ColorFilter.tint(headColor))
             Spacer(GlanceModifier.width(6.dp))
             Text(group[0].station, GlanceModifier.defaultWeight(), TextStyle(color = headColor, fontWeight = FontWeight.Bold, fontSize = 15.sp), maxLines = 1)
-            if (isNear) {
+            if (isNear && LocalSize.current.width >= 250.dp) {
                 Row(GlanceModifier.background(c.primary).cornerRadius(8.dp).padding(start = 6.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Image(ImageProvider(R.drawable.ic_near), null, GlanceModifier.size(12.dp), colorFilter = ColorFilter.tint(c.onPrimary))
@@ -377,30 +425,32 @@ private suspend fun currentLocation(ctx: Context): Location? {
 }
 
 @Composable
-private fun DepartureRow(e: Entry, d: DirTimes, now: Long) {
+private fun DepartureRow(e: Entry, d: DirTimes, now: Long, short: Boolean = false) {
     val up = upcoming(d, now)
+    val narrow = LocalSize.current.width < NARROW_WIDTH
     // Live times are in the accent colour, timetable-only times are muted.
     val live = GlanceTheme.colors.primary
     val muted = GlanceTheme.colors.onSurfaceVariant
     fun tint(dep: Departure) = if (dep.realtime) live else muted
-    Row(GlanceModifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(GlanceModifier.fillMaxWidth().height(if (short) COMPACT_ROW_HEIGHT else 32.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
-            GlanceModifier.size(40.dp, 24.dp).background(lineColor(e.line, e.type)).cornerRadius(6.dp),
+            GlanceModifier.size(if (narrow) 34.dp else 40.dp, 24.dp).background(lineColor(e.line, e.type)).cornerRadius(6.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(e.line, style = TextStyle(color = ColorProvider(Color.White), fontWeight = FontWeight.Bold, fontSize = 13.sp), maxLines = 1)
         }
-        Spacer(GlanceModifier.width(12.dp))
-        Text("to ", style = TextStyle(color = muted, fontSize = 15.sp))
-        Text(d.towards, GlanceModifier.defaultWeight(), TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp), maxLines = 1)
+        Spacer(GlanceModifier.width(if (narrow) 6.dp else 12.dp))
+        if (!narrow) Text("to ", style = TextStyle(color = muted, fontSize = 15.sp))
+        Text(d.towards, GlanceModifier.defaultWeight(), TextStyle(color = GlanceTheme.colors.onSurface, fontSize = if (narrow) 13.sp else 15.sp), maxLines = 1)
         // Fixed-width columns keep the minutes aligned down the widget: the next departure large, the two after it small.
-        Box(GlanceModifier.width(44.dp), contentAlignment = Alignment.CenterEnd) {
+        val minutesBox = if (narrow) GlanceModifier.padding(start = 4.dp) else GlanceModifier.width(44.dp)
+        Box(minutesBox, contentAlignment = Alignment.CenterEnd) {
             val dep = up.firstOrNull()
             val m = dep?.let { minutes(it.at, now) }
             Text(if (m == null) "–" else if (m == 0) "now" else "$m", style = TextStyle(
-                color = if (dep == null) muted else tint(dep), fontWeight = FontWeight.Bold, fontSize = 20.sp))
+                color = if (dep == null) muted else tint(dep), fontWeight = FontWeight.Bold, fontSize = if (narrow) 17.sp else 20.sp), maxLines = 1)
         }
-        Row(GlanceModifier.width(56.dp), horizontalAlignment = Alignment.End) {
+        if (!narrow) Row(GlanceModifier.width(56.dp), horizontalAlignment = Alignment.End) {
             up.drop(1).forEach { dep ->
                 Text("  ${minutes(dep.at, now)}", style = TextStyle(color = tint(dep), fontWeight = FontWeight.Medium, fontSize = 14.sp))
             }

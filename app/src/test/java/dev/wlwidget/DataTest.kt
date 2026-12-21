@@ -34,6 +34,22 @@ class DataTest {
         assertEquals(listOf(DirTimes("Neuwaldegg", emptyList())), d)
     }
 
+    @Test fun compactRowsKeepLineOrderAndChooseTheSoonestDirectionWhenOnlyOneFits() {
+        val now = 1_000_000L
+        val metro = Entry(diva, "Pilgramgasse", "U4", "ptMetro", listOf("H" to "Heiligenstadt", "R" to "Hütteldorf"))
+        val bus = Entry(diva, "Pilgramgasse", "12A", "ptBusCity", listOf("R" to "Schmelz"))
+        val north = DirTimes("Heiligenstadt", listOf(Departure(now - 60_000, true), Departure(now + 120_000, true)))
+        val west = DirTimes("Hütteldorf", listOf(Departure(now + 60_000, true)))
+        val busTime = DirTimes("Schmelz", listOf(Departure(now, true)))
+        val group = listOf(metro, bus)
+        val times = mapOf(metro to listOf(north, west), bus to listOf(busTime))
+
+        assertEquals(listOf(metro to west), compactRows(group, times, 1, now))
+        assertEquals(listOf(metro to north, metro to west), compactRows(group, times, 2, now))
+        assertEquals(listOf(metro to north, metro to west, bus to busTime), compactRows(group, times, 3, now))
+        assertEquals(listOf(metro to north), compactRows(group, times, 1, now + 91_000))
+    }
+
     @Test fun upcomingDropsGoneDeparturesAndCountsDownInWholeMinutes() {
         val now = 1_000_000_000L
         val d = DirTimes("x", listOf(-60_000L, -10_000L, 59_000L, 125_000L, 300_000L, 900_000L).map { Departure(now + it, true) })
